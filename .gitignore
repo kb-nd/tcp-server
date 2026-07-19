@@ -1,0 +1,21 @@
+# Build kimenetek
+build/
+out/
+*.obj
+*.exe
+*.ilk
+*.pdb
+*.tlog/
+
+# SQLite adatbázis és letöltött amalgamation
+*.db
+*.db-journal
+sqlite/sqlite3.h
+sqlite/sqlite3.c
+sqlite/sqlite.zip
+sqlite/sqlite-amalgamation-*/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
