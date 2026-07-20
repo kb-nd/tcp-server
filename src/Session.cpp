@@ -1,11 +1,16 @@
 // ===========================================================================
-//  Session.cpp  —  Egy kliens kapcsolat kiszolgálása
+//  Session.cpp  —  Egy kliens kapcsolat kiszolgálása (opcionális TLS-sel)
 // ===========================================================================
 #include "Session.h"
 #include "Database.h"
 #include "User.h"
 #include "Protocol.h"
+#include "TlsContext.h"
 
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <sstream>
@@ -35,20 +40,47 @@
     }
 #endif
 
-Session::Session(int clientSocket, const std::string& dbPath)
-    : sock_(clientSocket), dbPath_(dbPath) {}
+Session::Session(int clientSocket, const std::string& dbPath, TlsContext* tlsCtx)
+    : sock_(clientSocket), dbPath_(dbPath), tlsCtx_(tlsCtx) {}
 
 std::string Session::readRequest() {
     // Egyetlen sort olvasunk a socketről (parancsonként egy sor).
+    // TLS esetén az SSL_read TLS rekordokkal dolgozik, de byte-onként is
+    // hívható; a pufferelést az OpenSSL belsejében kezeli.
     std::string line;
     char c;
-    ssize_t n;
-    while ((n = socket_read(sock_, &c, 1)) == 1) {
+    int n;
+    while (true) {
+        if (tlsActive_) {
+            n = SSL_read(static_cast<SSL*>(ssl_), &c, 1);
+            // SSL_read visszatérés: >0 byte, 0 tiszta shutdown, <0 hiba.
+            // A hiba/WantReadable-t a hívó kezeli lentebb.
+            if (n <= 0) {
+                int err = SSL_get_error(static_cast<SSL*>(ssl_), n);
+                if (err == SSL_ERROR_ZERO_RETURN) {
+                    // Tiszta TLS lezárás.
+                    return line.empty() ? std::string() : line;
+                }
+                // Ha SSL_ERROR_WANT_READ/WRITE, újrapróbálkozunk (blokkoló
+                // socketnél ez általában nem fordul elő, de biztonságos).
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                    continue;
+                }
+                // Egyéb hiba: a kapcsolatot lezárjuk.
+                if (line.empty()) return std::string();
+                return line;
+            }
+        } else {
+            n = (int)socket_read(sock_, &c, 1);
+            if (n <= 0) {
+                if (line.empty()) return std::string();
+                return line;
+            }
+        }
         if (c == '\n') break;       // sor vége
         if (c == '\r') continue;    // CR elnyelése (CRLF támogatás)
         line.push_back(c);
     }
-    if (n <= 0 && line.empty()) return ""; // kliens bontotta / hiba
     return line;
 }
 
@@ -58,8 +90,20 @@ bool Session::sendLine(const std::string& line) {
     const char* p = out.data();
     size_t remaining = out.size();
     while (remaining > 0) {
-        ssize_t sent = socket_write(sock_, p, remaining);
-        if (sent <= 0) return false;
+        int sent;
+        if (tlsActive_) {
+            sent = SSL_write(static_cast<SSL*>(ssl_), p, (int)remaining);
+            if (sent <= 0) {
+                int err = SSL_get_error(static_cast<SSL*>(ssl_), sent);
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                    continue; // újrapróbálkozás
+                }
+                return false;
+            }
+        } else {
+            sent = (int)socket_write(sock_, p, remaining);
+            if (sent <= 0) return false;
+        }
         p += sent;
         remaining -= (size_t)sent;
     }
@@ -71,10 +115,44 @@ bool Session::run() {
     Database db(dbPath_);
     UserRepository users(db);
 
-    bool cleanExit = false;
+    // Ha TLS-t kértek, akkor az első lépés a handshake. Ha ez sikertelen,
+    // a kapcsolatot azonnal lezárjuk.
+    if (tlsCtx_ && tlsCtx_->isValid()) {
+        ssl_ = tlsCtx_->createSsl(sock_);
+        if (!ssl_) {
+            std::cerr << "SSL létrehozás sikertelen a sockethez\n";
+            return false;
+        }
+        std::string err;
+        if (!tlsCtx_->acceptHandshake(static_cast<SSL*>(ssl_), err)) {
+            std::cerr << "TLS handshake sikertelen: " << err << "\n";
+            TlsContext::closeSsl(static_cast<SSL*>(ssl_));
+            ssl_ = nullptr;
+            return false;
+        }
+        tlsActive_ = true;
+        std::cout << "TLS handshake sikeres (cipher: "
+                  << SSL_get_cipher_name(static_cast<SSL*>(ssl_)) << ")\n";
+    }
 
-    // Üdvözlés
-    sendLine(Protocol::ok("tcp-server ready. Commands: REGISTER LOGIN GET LIST UPDATE DELETE PING QUIT"));
+    bool cleanExit = false;
+    bool sentWelcome = false;
+
+    auto shutdownTls = [&]() {
+        if (tlsActive_ && ssl_) {
+            TlsContext::closeSsl(static_cast<SSL*>(ssl_));
+            ssl_ = nullptr;
+            tlsActive_ = false;
+        }
+    };
+
+    // Üdvözlés (a Session itt is kiküldi, hogy a protokoll azonos maradjon).
+    if (sendLine(Protocol::ok("tcp-server ready. Commands: REGISTER LOGIN GET LIST UPDATE DELETE PING QUIT"))) {
+        sentWelcome = true;
+    } else {
+        shutdownTls();
+        return false;
+    }
 
     while (true) {
         std::string raw = readRequest();
@@ -159,5 +237,7 @@ bool Session::run() {
         }
     }
 
+    shutdownTls();
+    (void)sentWelcome;
     return cleanExit;
 }

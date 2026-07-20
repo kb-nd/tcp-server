@@ -1,14 +1,22 @@
 // ===========================================================================
 //  main.cpp  —  TCP szerver indítása (C++17, platformfüggetlen socketekkel)
+// ---------------------------------------------------------------------------
+//  Opcionális TLS támogatás: --ssl-cert <fájl> --ssl-key <fájl> kapcsolókkal.
+//  Ha mindkettő meg van adva, a szerver TLS 1.2+ felett fogad kapcsolatokat.
 // ===========================================================================
 #include "Database.h"
 #include "User.h"
 #include "Session.h"
+#include "TlsContext.h"
+#include "ThreadPool.h"
 
 #include <iostream>
 #include <string>
-#include <thread>
-#include <vector>
+
+
+// Szálak száma a ThreadPool-ban. A hardverhez igazítható, de 8 szál általában jó kiindulópont.
+constexpr int MAX_THREADS = 8;
+
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -45,9 +53,41 @@ static void cleanupSockets() {
 #endif
 }
 
+static void printUsage(const char* prog) {
+    std::cout << "Hasznalat: " << prog << " [PORT] [ADATBAZIS_UTVONAL]\n"
+              << "  PORT                 - TCP port (alapertelmezett: 8080)\n"
+              << "  ADATBAZIS_UTVONAL    - SQLite fajl (alapertelmezett: tcp_server.db)\n"
+              << "Kornyezeti valtozok es kapcsolok:\n"
+              << "  --ssl-cert <fajl>    - TLS tanusitvany (PEM). Ha mindketto megadva,\n"
+              << "  --ssl-key  <fajl>    - TLS privat kulcs (PEM).  a szerver TLS-en figyel.\n";
+}
+
 int main(int argc, char* argv[]) {
-    const int PORT = (argc > 1) ? std::stoi(argv[1]) : 8080;
-    const std::string DB_PATH = (argc > 2) ? argv[2] : "tcp_server.db";
+    // Argumentumok feldolgozása: az első két pozicionális a PORT és DB_PATH,
+    // a többi --ssl-* kapcsoló.
+    std::string sslCert;
+    std::string sslKey;
+
+    // A PORT és DB_PATH pozicionális argumentumok, míg a --ssl-* kapcsolók
+    // bárhol megjelenhetnek. A kapcsolókat külön gyűjtjük, a maradék
+    // pozicionálisokból vesszük a portot és az adatbázist.
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--ssl-cert" && i + 1 < argc) {
+            sslCert = argv[++i];
+        } else if (a == "--ssl-key" && i + 1 < argc) {
+            sslKey = argv[++i];
+        } else if (a == "--help" || a == "-h") {
+            printUsage(argv[0]);
+            return 0;
+        } else {
+            positional.push_back(a);
+        }
+    }
+
+    const int PORT = (!positional.empty()) ? std::stoi(positional[0]) : 8080;
+    const std::string DB_PATH = (positional.size() > 1) ? positional[1] : "tcp_server.db";
 
     if (!initSockets()) {
         std::cerr << "Nem sikerült inicializálni a socketeket.\n";
@@ -60,6 +100,28 @@ int main(int argc, char* argv[]) {
         db.initSchema();
         UserRepository users(db);
         users.createTable();
+    }
+
+    // TLS kontextus előkészítése, ha kérték.
+    TlsContext tlsCtx;
+    if (!sslCert.empty() || !sslKey.empty()) {
+        if (sslCert.empty() || sslKey.empty()) {
+            std::cerr << "HIBA: a TLS-hez mind a --ssl-cert, mind a --ssl-key megadása kötelező.\n";
+            cleanupSockets();
+            return 1;
+        }
+        if (!TlsContext::globalInit()) {
+            std::cerr << "OpenSSL inicializálás sikertelen.\n";
+            cleanupSockets();
+            return 1;
+        }
+        std::string err;
+        if (!tlsCtx.loadCertificate(sslCert, sslKey, err)) {
+            std::cerr << "TLS tanúsítvány betöltése sikertelen: " << err << "\n";
+            cleanupSockets();
+            return 1;
+        }
+        std::cout << "TLS engedélyezve (cert=" << sslCert << ", key=" << sslKey << ")\n";
     }
 
     // Szerver socket létrehozása
@@ -96,10 +158,11 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::cout << "TCP szerver fut a " << PORT << " porton. Adatbázis: " << DB_PATH << "\n";
+    std::cout << "TCP szerver fut a " << PORT << " porton. Adatbázis: " << DB_PATH
+              << (tlsCtx.isValid() ? " (TLS)" : " (plain TCP)") << "\n";
     std::cout << "Leállítás: Ctrl+C  (vagy zárd be a terminált)\n";
 
-    std::vector<std::thread> threads;
+    ThreadPool pool(MAX_THREADS);
 
     while (true) {
         sockaddr_in clientAddr{};
@@ -110,24 +173,19 @@ int main(int argc, char* argv[]) {
 #endif
         socket_t clientFd = accept(serverFd, (sockaddr*)&clientAddr, &clientLen);
         if (clientFd == INVALID_SOCKET_VAL) {
-            break; // megszakadt fogadás (pl. leállítás)
+            break;
         }
 
         char ipStr[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &clientAddr.sin_addr, ipStr, sizeof(ipStr));
         std::cout << "Új kapcsolat: " << ipStr << "\n";
 
-        // Minden klienst egy külön szálban szolgálunk ki, saját DB-kapcsolattal.
-        threads.emplace_back([clientFd, DB_PATH]() {
-            Session session(clientFd, DB_PATH);
+        TlsContext* tlsPtr = tlsCtx.isValid() ? &tlsCtx : nullptr;
+        pool.enqueue([clientFd, DB_PATH, tlsPtr]() {
+            Session session(clientFd, DB_PATH, tlsPtr);
             session.run();
             socket_close(clientFd);
         });
-    }
-
-    // Várakozás a háttérszálakra
-    for (auto& t : threads) {
-        if (t.joinable()) t.join();
     }
 
     socket_close(serverFd);

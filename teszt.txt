@@ -1,0 +1,64 @@
+Szerver indítás:
+./build/tcp-server 8080
+
+másik terminalban:
+./test_loop.sh 5 localhost 8080
+
+
+  ┃  TLS módban
+  ┃
+
+Indítás:
+./build/tcp-server 8443 tcp_server.db --ssl-cert server.crt --ssl-key server.key
+
+Előtte kell egy tanúsítvány, ha nincs:
+
+openssl req -x509 -newkey rsa:2048 -nodes \
+         -keyout server.key -out server.crt -days 365 \
+         -subj "/CN=localhost"
+
+Utána:  
+
+TLS=1 ./test_loop.sh 2 127.0.0.1 8443
+vagy:
+TLS=1 ./test_loop.sh 3 localhost 8443
+
+     ▣  Build · DeepSeek V4 Flash Free · 2.9s
+
+
+
+  ┃                                                                                                                                                  Context
+  ┃  Localhost-ról tudom majd tesztelni Tls-el?                                                                                                      39,968 tokens
+  ┃                                                                                                                                                  0% used
+                                                                                                                                                     $0.00 spent
+     Igen, localhost-ról tökéletesen tesztelhető. A fenti példák mind localhost/127.0.0.1 címet használnak, és a build során is így teszteltem —
+     működik.                                                                                                                                        LSP
+                                                                                                                                                     LSPs are disabled
+     Gyors emlékeztető a leggyakoribb esetekre:
+
+     # 1. Önaláírt cert (fejlesztéshez, 1 napra)
+     openssl req -x509 -newkey rsa:2048 -nodes \
+         -keyout /tmp/server.key -out /tmp/server.crt -days 1 \
+         -subj "/CN=localhost"
+
+     # 2. Szerver indítása TLS módban
+     ./build/tcp-server 8443 ./tcp_server.db \
+         --ssl-cert /tmp/server.crt \
+         --ssl-key  /tmp/server.key
+
+     # 3. Teszt openssl s_client-tel (másik terminálban)
+     printf 'PING\nLIST\nQUIT\n' | openssl s_client -connect localhost:8443 -quiet 2>/dev/null
+     
+
+     Egy dolog, amire figyelj: a -quiet kapcsoló fontos, mert az openssl s_client önaláírt cert esetén egyébként a cert figyelmeztetéseit a
+     kimenetre írná, és az összekeveredne a szerver válaszaival. A -quiet ezt elnyomja.
+
+     Ha saját Python/Node/Go klienst írsz, akkor a -CAfile /tmp/server.crt (illetve a megfelelő SSL kontextus verify_mode = CERT_NONE vagy a CA
+     fájl betöltése) kell, hogy a self-signed cert elfogadásáról gondoskodj.
+
+     Fontos korlát: a böngészőből (pl. https://localhost:8443) nem fogsz tudni tesztelni, mert:
+
+     1. A szerverünk nem HTTP, hanem sor-alapú szöveges protokoll — a böngésző nem tud mit kezdeni vele.
+     2. A self-signed certet a böngésző figyelmeztetés nélkül elutasítaná.
+
+     Ha böngészős / REST klienst akarsz, ahhoz a projektet is át kellene alakítani (HTTP szerverré), az viszont más feladat.

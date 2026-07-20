@@ -8,6 +8,9 @@ Ugyanaz a forráskód fordítható **Linuxra (WSL/Debian)** és **Windowsra (CMD
 is — a socketkezelést `#ifdef _WIN32` választja el (WSL: POSIX socket +
 pthread/dl; CMD: Winsock + ws2_32).
 
+Opcionális **TLS/SSL** támogatás (OpenSSL-lel): a szerver plain TCP-n vagy
+TLS 1.2/1.3 felett is tud figyelni, a parancssori kapcsolóktól függően.
+
 ## Megnyitás / Futtatás
 
 ### A) WSL (Debian Linux) — ajánlott Windows 11 alatt
@@ -75,25 +78,89 @@ wsl ~/tcp-server/build/tcp-server 8080
 ## A szerver indítása (parancssori argumentumok)
 
 ```bash
-./build/tcp-server [PORT] [ADATBAZIS_UTVONAL]
+./build/tcp-server [PORT] [ADATBAZIS_UTVONAL] [--ssl-cert <fájl> --ssl-key <fájl>]
 ```
 
 | Argumentum | Alapértelmezett | Leírás |
 |-----------|-----------------|--------|
 | `PORT` | `8080` | TCP port, amin a szerver figyel |
 | `ADATBAZIS_UTVONAL` | `tcp_server.db` | SQLite fájl útvonala (létrejön, ha nincs) |
+| `--ssl-cert <fájl>` | — | TLS tanúsítvány (PEM). Csak a `--ssl-key`-vel együtt. |
+| `--ssl-key <fájl>` | — | TLS privát kulcs (PEM). Csak a `--ssl-cert`-tel együtt. |
 
 Példák:
 ```bash
-./build/tcp-server                 # 8080, ./tcp_server.db
-./build/tcp-server 9000            # 9000-es port, ./tcp_server.db
-./build/tcp-server 9000 /tmp/adat.db   # 9000-es port, /tmp/adat.db
+./build/tcp-server                       # 8080, plain TCP, ./tcp_server.db
+./build/tcp-server 9000                  # 9000-es port, plain TCP
+./build/tcp-server 9000 /tmp/adat.db     # 9000-es port, /tmp/adat.db
+./build/tcp-server 8443 ./tcp_server.db \
+    --ssl-cert ./server.crt --ssl-key ./server.key   # TLS 1.2+ mód
 ```
 
 A szerver a konzolon kiírja az indulást, majd minden új kapcsolatnál az
 IP-címet. Leállítás: `Ctrl+C`.
 
-## Kliens hívások (Linux parancssorból)
+## TLS/SSL támogatás
+
+A szerver OpenSSL-t használ. Ha a build során a `find_package(OpenSSL)`
+sikeres, a TLS automatikusan elérhető; ha nincs OpenSSL a rendszeren, a
+szerver csak plain TCP-n fordul, és a `--ssl-*` kapcsolók linkelési hibát
+adnak.
+
+### OpenSSL telepítése
+
+- **Debian/Ubuntu/WSL:** `sudo apt install libssl-dev`
+- **Windows (vcpkg):** `vcpkg install openssl:x64-windows`
+- **Windows (Chocolatey):** `choco install openssl`
+
+### Önaláírt tanúsítvány generálása (fejlesztéshez)
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout server.key -out server.crt -days 365 \
+    -subj "/CN=localhost"
+```
+
+### TLS szerver indítása
+
+```bash
+./build/tcp-server 8443 ./tcp_server.db --ssl-cert ./server.crt --ssl-key ./server.key
+```
+
+A szerver a `8443`-as porton figyel TLS 1.2+ felett, minimum TLS 1.2-t
+követel meg, és a nem biztonságos cipher listákat (NULL, EXPORT, DES, RC4,
+MD5, PSK, SRP) kizárja. A használt TLS verziót és cipher-t a kliens
+oldaláról lehet ellenőrizni (lásd lentebb).
+
+### Kliens hívások TLS szerverhez (openssl s_client)
+
+A legegyszerűbb univerzális kliens az `openssl s_client`:
+
+```bash
+# Egyszeri parancs TLS-en (önaláírt cert: -verify_quiet nem kell,
+# a s_client figyelmeztet, de a kommunikáció működik):
+printf 'PING\n' | openssl s_client -connect localhost:8443 -quiet 2>/dev/null
+
+# Több parancs egy munkamenetben:
+printf 'REGISTER Bob bob@x.com user bobpass\nLIST\nQUIT\n' \
+    | openssl s_client -connect localhost:8443 -quiet 2>/dev/null
+
+# TLS egyeztetés ellenőrzése:
+echo | openssl s_client -connect localhost:8443 2>&1 | grep -E "Protocol|Cipher"
+# Várt kimenet: Protocol : TLSv1.3 (vagy TLSv1.2), Cipher : TLS_AES_256_GCM_SHA384
+```
+
+A `-quiet` elnyomja a cert-figyelmeztetéseket. Ha a kliens oldalán
+szükséges a cert ellenőrzése is, használd a `-CAfile server.crt` kapcsolót.
+
+### Plain TCP kliens TLS port ellen
+
+A plain TCP kliens (pl. `nc`, `telnet`) **nem tud** csatlakozni a TLS
+portjához: a szerver a handshake-nél `wrong version number` hibát jelez,
+és bontja a kapcsolatot. Fordítva is igaz: egy TLS kliens nem tud
+plain TCP porthoz csatlakozni.
+
+## Kliens hívások (plain TCP, fejlesztéshez)
 
 A legegyszerűbb eszköz a **netcat** (`nc`). Telepítés Debianon:
 ```bash
